@@ -1,0 +1,745 @@
+---
+title: "FinalProject"
+author: "Benjamin Hoffman"
+date: "2025-04-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Load packages
+```{r, load_packages}
+library(tidyverse)
+library(coefplot)
+library(caret)
+library(gridExtra)
+library(rstanarm)
+library(tidymodels)
+library(tune)
+library(ranger)
+library(xgboost)
+library(nnet)
+library(kknn)
+library(earth)
+library(vip)
+library(dplyr)
+```
+
+### Read Testing data
+```{r, read_training_data}
+file_path <- 'paint_project_train_data.csv'
+
+df_train <- readr::read_csv(file_path, col_names = TRUE)
+
+df_train %>% glimpse()
+```
+
+### Read Holdout data
+```{r, read_holdout_data}
+file_path <- 'paint_project_holdout_data.csv'
+
+df_holdout <- readr::read_csv(file_path, col_names = TRUE)
+
+df_holdout %>% glimpse()
+```
+
+### Creating the log transformed data for the Regression Task
+```{r, reg_01}
+df_trainii <- df_train |> 
+  mutate(y = boot::logit( (response - 0) / (100 - 0) ) ) |> 
+  select(R, G, B, 
+         Lightness, Saturation, Hue,
+         y)
+```
+
+## Part i: Exploration
+```{r}
+# Counts for categorical variables
+df_trainii %>% 
+  count(Lightness, Saturation)
+#Histogram for continuous variables
+df_trainii %>%
+  ggplot(mapping = aes(x = R)) +
+      geom_histogram()
+df_trainii %>%
+  ggplot(mapping = aes(x = G)) +
+      geom_histogram()
+df_trainii %>%
+  ggplot(mapping = aes(x = B)) +
+      geom_histogram()
+df_trainii %>%
+  ggplot(mapping = aes(x = Hue)) +
+      geom_histogram()
+df_trainii %>%
+  ggplot(mapping = aes(x = y)) +
+      geom_histogram()
+```
+The distributions of the continuous variables do not appear to be guassian. 
+```{r}
+cont_var_summary <- function(data, group)
+  data %>%
+  group_by({{group}}) %>%
+  reframe(across(c(R, G, B, Hue, response), list(mean = mean, sd = sd, median = median, min = min, max = max)))
+
+Lightness_summary <- cont_var_summary(df_train, Lightness); Lightness_summary
+Saturation_summary <- cont_var_summary(df_train, Saturation); Saturation_summary
+Outcome0_summary <- cont_var_summary(df_train, outcome==1); Outcome0_summary
+
+
+```
+
+
+```{r}
+const_var_correlation <- cor(df_trainii %>% select(R, G, B, Hue))
+const_var_correlation
+```
+ 
+
+```{r}
+y_correlation <- cor(df_trainii %>% select(R, G, B, Hue, y))
+y_correlation
+response_correlation <- cor(df_train %>% select(R, G, B, Hue, response))
+response_correlation
+Lightness_y_correlation <- df_trainii %>% group_by(Lightness) %>% summarize(
+  R = cor(R, y),
+  G = cor(G, y),
+  B = cor(B, y), 
+  Hue = cor(Hue, y))
+Lightness_y_correlation
+Saturation_y_correlation <- df_trainii %>% group_by(Saturation) %>% summarize(
+  R = cor(R, y),
+  G = cor(G, y),
+  B = cor(B, y), 
+  Hue = cor(Hue, y))
+Saturation_y_correlation
+```
+
+
+```{r}
+ggplot(df_train, aes(x = R, fill = factor(outcome))) +
+  geom_density()
+ggplot(df_train, aes(x = G, fill = factor(outcome))) +
+  geom_density()
+ggplot(df_train, aes(x = B, fill = factor(outcome))) +
+  geom_density()
+ggplot(df_train, aes(x = Hue, fill = factor(outcome))) +
+  geom_density()
+ggplot(df_train, aes(x = Lightness, fill = factor(outcome))) +
+  geom_density()
+ggplot(df_train, aes(x = Saturation, fill = factor(outcome))) +
+  geom_density()
+```
+
+
+## Part ii: Regression
+
+### iiA): Linear Models
+
+```{r}
+# Intercept only
+model_inter <- lm(y ~ 1, data = df_trainii)
+
+# Categorical variables only
+model_cat <- lm(y ~ Lightness + Saturation, data = df_trainii)
+
+# Continuous variables only
+model_cont <- lm(y ~ R + G + B + Hue, data = df_trainii)
+
+# All variables
+model_additive <- lm(y ~ R + G + B + Hue + Lightness + Saturation, data = df_trainii)
+
+# Categorical and continuous interactions
+model_int1 <- lm(y ~ (R + G + B + Hue) * (Lightness + Saturation), data = df_trainii)
+
+# Categorical inputs with added pairwise interactions with continuous inputs
+model_int2 <- lm(y ~ (R + G + B + Hue)^2 + Lightness + Saturation, data = df_trainii)
+
+# Categorical and continuous interactions plus pairwise interactions
+model_full <- lm(y ~ (R + G + B + Hue)^2 * (Lightness + Saturation), data = df_trainii)
+
+# Continuous variables squared only
+model_cont_squared <- lm(y ~ R^2 + G^2 + B^2 + Hue^2, data = df_trainii)
+
+# Categorical variables squared only
+model_cat_squared <- lm(y ~ Lightness^2 + Saturation^2, data = df_trainii)
+
+# All variables squared
+model_additive_squared <- lm(y ~ R^2 + G^2 + B^2 + Hue^2 + Lightness^2 + Saturation^2, data = df_trainii)
+
+# List of all linear models
+model_list <- list(
+  Intercept = model_inter,
+  Categorical = model_cat,
+  Continuous = model_cont,
+  Additive = model_additive,
+  CatContInteraction = model_int1,
+  ContInteraction = model_int2,
+  FullInteraction = model_full,
+  Categorical_squared = model_cat_squared,
+  Continuous_squared = model_cont_squared,
+  Additive_squared = model_additive_squared
+)
+
+#Comparing AIC for all models
+aic_results <- sapply(model_list, AIC)
+top_models <- aic_results[order(aic_results)][1:3]
+top_models
+coefplot(model_full)
+coefplot(model_int1)
+coefplot(model_int2)
+```
+
+### iiB): Bayesian Linear Models
+
+```{r, eval = TRUE}
+### Fitting model_full with Bayesian formula
+bayes_model_full <- stan_glm(
+  y ~ (R + G + B + Hue)^2 * (Lightness + Saturation),
+  data = df_trainii,
+  family = gaussian(),
+  prior = normal(0, 2.5),
+  prior_intercept = normal(0, 5),
+  prior_aux = exponential(1),
+  chains = 2,
+  iter = 400,
+  seed = 123
+)
+
+### Fitting model_int1 with Bayesian formula
+bayes_model_int1 <- stan_glm(
+  y ~ (R + G + B + Hue) * (Lightness + Saturation),
+  data = df_trainii,
+  family = gaussian(),
+  prior = normal(0, 2.5),
+  prior_intercept = normal(0, 5),
+  prior_aux = exponential(1),
+  chains = 2,
+  iter = 400,
+  seed = 123
+)
+
+```
+
+
+```{r}
+#Testing both models performance
+loo_full <- loo(bayes_model_full)
+loo_int1 <- loo(bayes_model_int1, k_threshold = 0.7)
+
+loo_full
+loo_int1
+```
+
+
+```{r}
+coefficient_summary_stats <- as.data.frame(posterior_interval(bayes_model_int1, prob = 0.95))
+coefficient_summary_stats$mean <- colMeans(as.matrix(bayes_model_int1))
+coefficient_summary_stats
+
+posterior_sigma <- as.matrix(bayes_model_int1, pars = "sigma")
+posterior_sigma_stats <- data.frame(
+  mean = mean(posterior_sigma),
+  sd = sd(posterior_sigma),
+  `2.5%` = quantile(posterior_sigma, 0.025),
+  `97.5%` = quantile(posterior_sigma, 0.975)
+)
+posterior_sigma_stats
+lm_mle <- sigma(model_int1)
+lm_mle
+```
+
+
+### iiC): Linear Models Predictions
+
+```{r}
+#function to predict the lm models
+predict_lm <- function(model, newdata) {
+  preds <- predict(model, newdata = newdata, 
+                   interval = "prediction", level = 0.95)
+  conf <- predict(model, newdata = newdata, 
+                  interval = "confidence", level = 0.95)
+  
+  cbind(newdata, 
+        pred_mean = preds[,1],
+        pred_lwr = preds[,2],
+        pred_upr = preds[,3],
+        conf_lwr = conf[,2],
+        conf_upr = conf[,3])
+}
+
+pred_full <- predict_lm(model_full, df_holdout)
+pred_int1 <- predict_lm(model_int1, df_holdout)
+
+pred_full %>%
+  ggplot(mapping = aes(x = R, y = pred_mean)) +
+  geom_ribbon(mapping = aes(ymin = pred_lwr, ymax = pred_upr, fill = "Prediction"), color = 'black') +
+  geom_ribbon(mapping = aes(ymin = conf_lwr, ymax = conf_upr, fill = "Confidence"), color = 'blue') +
+  geom_line(color = 'red', linewidth = .5) +
+  facet_grid(~Lightness) +
+  ggtitle("model_full Predictions")
+
+pred_int1 %>%
+  ggplot(mapping = aes(x = R, y = pred_mean)) +
+  geom_ribbon(mapping = aes(ymin = pred_lwr, ymax = pred_upr, fill = "Prediction"), color = 'black') +
+  geom_ribbon(mapping = aes(ymin = conf_lwr, ymax = conf_upr, fill = "Confidence"), color = 'blue') +
+  geom_line(color = 'red', linewidth = .5) +
+  facet_grid(~ Lightness) +
+  ggtitle("model_int1 Predictions")
+  
+
+```
+
+### iiD): Train/Tune with Resampling
+
+```{r}
+set.seed(123)
+cv_folds <- vfold_cv(df_trainii, v = 5)
+
+# basic recipe for all models
+basic_recipe <- recipe(y ~ ., data = df_trainii) %>%
+  step_dummy(all_nominal_predictors())
+
+# basic recipe with interactions for all models
+interaction_recipe <- recipe(y ~ ., data = df_trainii) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_interact(terms = ~ (R + G + B + Hue)^2)
+
+# specifications for all models
+lm_spec <- linear_reg() %>% set_engine("lm")
+en_spec <- linear_reg(penalty = tune(), mixture = tune()) %>% set_engine("glmnet")
+nnet_spec <- mlp(hidden_units = tune()) %>% 
+  set_engine("nnet") %>% set_mode("regression")
+rf_spec <- rand_forest(mtry = tune(), min_n = tune()) %>% 
+  set_engine("ranger", importance = "permutation") %>% set_mode("regression")
+xgb_spec <- boost_tree(learn_rate = tune()) %>% 
+  set_engine("xgboost") %>% set_mode("regression")
+knn_spec <- nearest_neighbor(neighbors = tune()) %>% 
+  set_engine("kknn") %>% set_mode("regression")
+mars_spec <- mars(num_terms = tune()) %>% 
+  set_engine("earth") %>% set_mode("regression")
+
+# create workflows for all the models
+lm_basic_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(lm_spec)
+lm_int_wf <- workflow() %>% add_recipe(interaction_recipe) %>% add_model(lm_spec)
+en_basic_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(en_spec)
+en_int_wf <- workflow() %>% add_recipe(interaction_recipe) %>% add_model(en_spec)
+nnet_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(nnet_spec)
+rf_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(rf_spec)
+xgb_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(xgb_spec)
+knn_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(knn_spec)
+mars_wf <- workflow() %>% add_recipe(basic_recipe) %>% add_model(mars_spec)
+
+# Fit and Tune all models
+lm_basic_fit <- fit_resamples(lm_basic_wf, resamples = cv_folds, metrics = metric_set(rmse, rsq))
+lm_int_fit <- fit_resamples(lm_int_wf, resamples = cv_folds, metrics = metric_set(rmse, rsq))
+en_basic_tuned <- tune_grid(en_basic_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+en_int_tuned <- tune_grid(en_int_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+nnet_tuned <- tune_grid(nnet_wf, resamples = cv_folds, grid = 10,metrics = metric_set(rmse, rsq))
+rf_tuned <- tune_grid(rf_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+xgb_tuned <- tune_grid(xgb_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+knn_tuned <- tune_grid(knn_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+mars_tuned <- tune_grid(mars_wf, resamples = cv_folds, grid = 10, metrics = metric_set(rmse, rsq))
+
+# evaluate the best model
+results <- tibble(
+  Model = c(
+    "Linear Basic",
+    "Linear Interaction",
+    "Elastic Net Basic",
+    "Elastic Net Interaction",
+    "Neural Network",
+    "Random Forest",
+    "XGBoost",
+    "KNN",
+    "MARS"
+  ),
+  RMSE = c(
+    collect_metrics(lm_basic_fit) %>% filter(.metric == "rmse") %>% pull(mean),
+    collect_metrics(lm_int_fit) %>% filter(.metric == "rmse") %>% pull(mean),
+    show_best(en_basic_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(en_int_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(nnet_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(rf_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(xgb_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(knn_tuned, metric = "rmse", n = 1) %>% pull(mean),
+    show_best(mars_tuned, metric = "rmse", n = 1) %>% pull(mean)
+  )) %>%
+  arrange(RMSE)
+results
+```
+
+## Part iii: Classification
+
+### iiiA): GLM
+
+```{r}
+# Intercept only
+glm_inter <- glm(outcome ~ 1, data = df_train, family = binomial())
+
+# Categorical variables only
+glm_cat <- glm(outcome ~ Lightness + Saturation, data = df_train, family = binomial())
+
+# Continuous variables only
+glm_cont <- glm(outcome ~ R + G + B + Hue, data = df_train, family = binomial())
+
+# All variables
+glm_additive <- glm(outcome ~ R + G + B + Hue + Lightness + Saturation, data = df_train, family = binomial())
+
+# Categorical and continuous interactions
+glm_int1 <- glm(outcome ~ (R + G + B + Hue) * (Lightness + Saturation), data = df_train, family = binomial())
+
+# Categorical inputs with added pairwise interactions with continuous inputs
+glm_int2 <- glm(outcome ~ (R + G + B + Hue)^2 + Lightness + Saturation, data = df_train, family = binomial())
+
+# Categorical and continuous interactions plus pairwise interactions
+glm_full <- glm(outcome ~ (R + G + B + Hue)^2 * (Lightness + Saturation), data = df_train, family = binomial())
+
+# Continuous variables squared only
+glm_cont_squared <- glm(outcome ~ R^2 + G^2 + B^2 + Hue^2, data = df_train, family = binomial())
+
+# Categorical variables squared only
+glm_cat_squared <- glm(outcome ~ Lightness^2 + Saturation^2, data = df_train, family = binomial())
+
+# All variables squared
+glm_additive_squared <- glm(outcome ~ R^2 + G^2 + B^2 + Hue^2 + Lightness^2 + Saturation^2, data = df_train, family = binomial())
+
+# List of all GLM models
+glm_list <- list(
+  Intercept = glm_inter,
+  Categorical = glm_cat,
+  Continuous = glm_cont,
+  Additive = glm_additive,
+  CatContInteraction = glm_int1,
+  ContInteraction = glm_int2,
+  FullInteraction = glm_full,
+  Categorical_squared = glm_cat_squared,
+  Continuous_squared = glm_cont_squared,
+  Additive_squared = glm_additive_squared
+)
+
+#Comparing AIC for all models
+aic_results <- sapply(glm_list, AIC)
+top_models <- aic_results[order(aic_results)][1:3]
+top_models
+coefplot(glm_full)
+coefplot(glm_int1)
+coefplot(glm_int2)
+```
+
+
+### iiiB): Bayesian GLM
+
+```{r, eval = TRUE}
+# Fitting glm_full with Bayesian formula
+bayes_glm_full <- stan_glm(
+  outcome ~ (R + G + B + Hue)^2 * (Lightness + Saturation),
+  data = df_train,
+  family = binomial(),
+  prior = normal(0, 2.5),
+  prior_intercept = normal(0, 5),
+  prior_aux = exponential(1),
+  chains = 2,
+  iter = 400,
+  seed = 123
+)
+
+# Fitting glm_int1 with Bayesian formula
+bayes_glm_int1 <- stan_glm(
+  outcome ~ (R + G + B + Hue) * (Lightness + Saturation),
+  data = df_train,
+  family = binomial(),
+  prior = normal(0, 2.5),
+  prior_intercept = normal(0, 5),
+  prior_aux = exponential(1),
+  chains = 2,
+  iter = 400,
+  seed = 123
+)
+
+```
+
+```{r}
+#Testing both models performance
+loo_glm_full <- loo(bayes_glm_full)
+loo_glm_int1 <- loo(bayes_glm_int1)
+
+loo_glm_full
+loo_glm_int1
+```
+
+
+```{r}
+glm_coefficient_summary_stats <- as.data.frame(posterior_interval(bayes_glm_int1, prob = 0.95))
+glm_coefficient_summary_stats$mean <- colMeans(as.matrix(bayes_glm_int1))
+glm_coefficient_summary_stats
+
+glm_posterior_sigma <- as.matrix(bayes_model_int1, pars = "sigma")
+glm_posterior_sigma_stats <- data.frame(
+  mean = mean(glm_posterior_sigma),
+  sd = sd(glm_posterior_sigma),
+  `2.5%` = quantile(glm_posterior_sigma, 0.025),
+  `97.5%` = quantile(glm_posterior_sigma, 0.975)
+)
+glm_posterior_sigma_stats
+```
+
+### iiiC): GLM Preditions
+
+```{r}
+#prediction grid with R as the primary input and Lightness as the seconddary input
+glm_prediction_grid <- expand.grid(
+  R = df_holdout$R,
+  Lightness = unique(df_holdout$Lightness),
+  G = median(df_holdout$G),
+  B = median(df_holdout$B),
+  Hue = median(df_holdout$Hue),
+  Saturation = "pure"
+)
+
+# Make predictions with both models
+glm_full_pred <- posterior_linpred(bayes_glm_full, newdata = glm_prediction_grid, transform = TRUE)
+glm_int1_pred <- posterior_linpred(bayes_glm_int1, newdata = glm_prediction_grid, transform = TRUE)
+
+# Calculate mean and credible intervals
+glm_predictions <- glm_prediction_grid %>%
+  mutate(
+    full_mean = colMeans(glm_full_pred),
+    full_lwr = apply(glm_full_pred, 2, quantile, probs = 0.025),
+    full_upr = apply(glm_full_pred, 2, quantile, probs = 0.975),
+    int1_mean = colMeans(glm_int1_pred),
+    int1_lwr = apply(glm_int1_pred, 2, quantile, probs = 0.025),
+    int1_upr = apply(glm_int1_pred, 2, quantile, probs = 0.975)
+  )
+
+# Map results
+glm_predictions %>%
+  ggplot(mapping = aes(x = R, y = full_mean)) +
+  geom_ribbon(mapping = aes(ymin = full_lwr, ymax = full_upr, fill = Lightness), alpha = 0.2) +
+  geom_line(mapping = aes(color = Lightness), linewidth = 1) +
+  facet_wrap(~Lightness) +
+  ggtitle("bayes_glm_full Predictions")
+
+glm_predictions %>%
+  ggplot(mapping = aes(x = R, y = int1_mean)) +
+  geom_ribbon(mapping = aes(ymin = int1_lwr, ymax = int1_upr, fill = Lightness), alpha = 0.2) +
+  geom_line(mapping = aes(color = Lightness), linewidth = 1) +
+  facet_wrap(~Lightness) +
+  ggtitle("bayes_glm_int1 Predictions")
+```
+
+
+### iiiD): Train/Tune with Resampling
+
+```{r}
+set.seed(123)
+df_class_train <- df_train %>% 
+  mutate(outcome = as.factor(outcome))
+cv_folds <- vfold_cv(df_class_train, v = 5)
+
+# basic recipe for all models
+glm_basic_recipe <- recipe(outcome ~ ., data = df_class_train) %>%
+  step_dummy(all_nominal_predictors())
+
+# basic recipe with interactions for all models
+glm_interaction_recipe <- recipe(outcome ~ ., data = df_class_train) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_interact(terms = ~ (R + G + B + Hue)^2)
+
+# specifications for all models
+glm_spec <- logistic_reg() %>% set_engine("glm") %>% set_mode("classification")
+glm_en_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>% set_engine("glmnet") %>% set_mode("classification")
+glm_nnet_spec <- mlp(hidden_units = tune(), penalty = tune()) %>% 
+  set_engine("nnet") %>% set_mode("classification")
+glm_rf_spec <- rand_forest(mtry = tune(), min_n = tune()) %>% 
+  set_engine("ranger", importance = "permutation") %>% set_mode("classification")
+glm_xgb_spec <- boost_tree(tree_depth = tune(), learn_rate = tune(), mtry = tune()) %>% 
+  set_engine("xgboost") %>% set_mode("classification")
+glm_knn_spec <- nearest_neighbor(neighbors = tune()) %>% 
+  set_engine("kknn") %>% set_mode("classification")
+glm_mars_spec <- mars(num_terms = tune()) %>% 
+  set_engine("earth") %>% set_mode("classification")
+
+# create workflows for all the models
+glm_basic_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_spec)
+glm_int_wf <- workflow() %>% add_recipe(glm_interaction_recipe) %>% add_model(glm_spec)
+glm_en_basic_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_en_spec)
+glm_en_int_wf <- workflow() %>% add_recipe(glm_interaction_recipe) %>% add_model(glm_en_spec)
+glm_nnet_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_nnet_spec)
+glm_rf_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_rf_spec)
+glm_xgb_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_xgb_spec)
+glm_knn_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_knn_spec)
+glm_mars_wf <- workflow() %>% add_recipe(glm_basic_recipe) %>% add_model(glm_mars_spec)
+
+# Fit and Tune all models
+glm_basic_fit <- fit_resamples(glm_basic_wf, resamples = cv_folds, metrics = metric_set(roc_auc, accuracy))
+glm_int_fit <- fit_resamples(glm_int_wf, resamples = cv_folds, metrics = metric_set(roc_auc, accuracy))
+glm_en_basic_tuned <- tune_grid(glm_en_basic_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+glm_en_int_tuned <- tune_grid(glm_en_int_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+glm_nnet_tuned <- tune_grid(glm_nnet_wf, resamples = cv_folds, grid = 10,metrics = metric_set(roc_auc, accuracy))
+glm_rf_tuned <- tune_grid(glm_rf_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+glm_xgb_tuned <- tune_grid(glm_xgb_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+glm_knn_tuned <- tune_grid(glm_knn_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+glm_mars_tuned <- tune_grid(glm_mars_wf, resamples = cv_folds, grid = 10, metrics = metric_set(roc_auc, accuracy))
+
+# evaluate the best model
+glm_results <- tibble(
+  Model = c(
+    "Linear Basic",
+    "Linear Interaction",
+    "Elastic Net Basic",
+    "Elastic Net Interaction",
+    "Neural Network",
+    "Random Forest",
+    "XGBoost",
+    "KNN",
+    "MARS"
+  ),
+  roc_auc = c(
+    collect_metrics(glm_basic_fit) %>% filter(.metric == "roc_auc") %>% pull(mean),
+    collect_metrics(glm_int_fit) %>% filter(.metric == "roc_auc") %>% pull(mean),
+    show_best(glm_en_basic_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_en_int_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_nnet_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_rf_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_xgb_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_knn_tuned, metric = "roc_auc", n = 1) %>% pull(mean),
+    show_best(glm_mars_tuned, metric = "roc_auc", n = 1) %>% pull(mean)
+  )) %>%
+  arrange(desc(roc_auc))
+glm_results
+```
+
+
+## Part iv: Interpretation
+
+### Part ivA) Input Importance
+
+
+```{r}
+#Calculate and display most important features for the regression Random Forest model
+rf_important_vars <- select_best(rf_tuned, metric = "rmse")
+rf_final_wf <- finalize_workflow(rf_wf, rf_important_vars)
+rf_final_fit <- fit(rf_final_wf, data = df_trainii)
+rf_vars <- extract_fit_parsnip(rf_final_fit)$fit
+vip(rf_vars, num_features = 10) +
+  ggtitle("Most important Inputs of Regression RF")
+
+#Calculate and display most important features for the Classification Random Forest model
+glm_rf_important_vars <- select_best(glm_rf_tuned, metric = "roc_auc")
+glm_rf_final_wf <- finalize_workflow(glm_rf_wf, glm_rf_important_vars)
+glm_rf_final_fit <- fit(glm_rf_final_wf, data = df_class_train)
+glm_rf_vars <- extract_fit_parsnip(glm_rf_final_fit)
+vip(glm_rf_vars, num_features = 10) +
+  ggtitle("Most important Inputs of Classification RF")
+```
+
+
+### Part ivB) Input Insights
+
+```{r}
+# calculate the predictions for the Regression RF
+rf_reg_predictions <- predict(rf_final_fit, new_data = df_trainii) %>%
+  bind_cols(df_trainii) %>%
+  mutate(residual = .pred - y)
+# calculate RMSE for all Lightness-Saturation pairs
+reg_predictions_metrics <- rf_reg_predictions %>%
+  group_by(Lightness, Saturation) %>%
+  summarize(
+    rmse = sqrt(mean(residual^2)),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(rmse))
+hardest_reg <- reg_predictions_metrics %>%
+  slice_head(n = 1)
+easiest_reg <- reg_predictions_metrics %>%
+  slice_tail(n = 1)
+hardest_reg
+easiest_reg
+
+# calculate the predictions for the Classification RF
+rf_class_predictions <- predict(glm_rf_final_fit, new_data = df_class_train, type = "prob") %>%
+  bind_cols(df_class_train) %>%
+  mutate(correct = as.numeric(.pred_1 > .5) == outcome)
+# calculate accuracy for all Lightness-Saturation pairs
+class_predictions_metrics <- rf_class_predictions %>%
+  group_by(Lightness, Saturation) %>%
+  summarize(
+    accuracy = mean(correct),
+    .groups = 'drop'
+  ) %>%
+  arrange(accuracy)
+hardest_class <- class_predictions_metrics %>%
+  slice_head(n = 1)
+easiest_class <- class_predictions_metrics %>%
+  slice_tail(n = 1)
+hardest_class
+easiest_class
+```
+
+
+### Part ivC) Prediction insights
+
+```{r}
+#prediction grid for Regression RF
+surface_reg_grid <- function(light, sat) {
+  expand.grid(
+    G = seq(min(df_train$G), max(df_train$G), length.out = 101),
+    R = seq(min(df_train$R), max(df_train$R), length.out = 101),
+    Lightness = light,
+    Saturation = sat,
+    Hue = median(df_train$Hue),
+    B = median(df_train$B)
+  )
+}
+#prediction grid for Classification RF
+surface_class_grid <- function(light, sat) {
+  expand.grid(
+    G = median(df_class_train$G),
+    R = median(df_class_train$R),
+    Lightness = light,
+    Saturation = sat,
+    Hue = seq(min(df_class_train$Hue), max(df_class_train$Hue), length.out = 101),
+    B = seq(min(df_class_train$B), max(df_class_train$B), length.out = 101),
+    response = NA
+  )
+}
+
+#hardest regression combination
+hardest_reg_data <- surface_reg_grid(hardest_reg$Lightness, hardest_reg$Saturation) %>%
+  mutate(pred = predict(rf_final_fit, .)$.pred)
+hardest_reg_data %>%
+  ggplot(mapping = aes(G, R, fill = pred)) +
+  geom_raster() +
+  scale_fill_viridis_c("Logit Response") +
+  ggtitle("Hardest Lightness-Saturation combination for Regression RF")
+
+# easiest regression combination
+easiest_reg_data <- surface_reg_grid(easiest_reg$Lightness, easiest_reg$Saturation) %>%
+  mutate(pred = predict(rf_final_fit, .)$.pred)
+easiest_reg_data %>%
+  ggplot(mapping = aes(G, R, fill = pred)) +
+  geom_raster() +
+  scale_fill_viridis_c("Logit Response") +
+  ggtitle("Easiest Lightness-Saturation combination for Regression RF")
+
+#hardest classification combination
+hardest_class_data <- surface_class_grid(hardest_class$Lightness, hardest_class$Saturation) %>%
+  mutate(prob = predict(glm_rf_final_fit, ., type = "prob")$.pred_1)
+hardest_class_data %>%
+  ggplot(mapping = aes(Hue, B, fill = prob)) +
+  geom_raster() +
+  scale_fill_viridis_c("Probability", limits = c(0, 1)) +
+  ggtitle("Hardest Lightness-Saturation combination for Classification RF")
+
+# easiest classification combination
+easiest_class_data <- surface_class_grid(easiest_class$Lightness, easiest_class$Saturation) %>%
+  mutate(prob = predict(glm_rf_final_fit, ., type = "prob")$.pred_1)
+easiest_class_data %>%
+  ggplot(mapping = aes(Hue, B, fill = prob)) +
+  geom_raster() +
+  scale_fill_viridis_c("Probability", limits = c(0, 1)) +
+  ggtitle("Easiest Lightness-Saturation combination for Classification RF")
+```
+
